@@ -96,8 +96,7 @@ type serviceOAuth2Config struct {
 	resource string
 }
 
-// withResource appends the resource parameter to opts. A service without a url,
-// such as a stdio server, has no resource to name.
+// A service without a url, such as a stdio server, has no resource to name.
 func (c *serviceOAuth2Config) withResource(opts ...oauth2.AuthCodeOption) []oauth2.AuthCodeOption {
 	if c.resource == "" {
 		return opts

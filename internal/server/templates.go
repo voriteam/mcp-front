@@ -64,8 +64,7 @@ type ServicesPageData struct {
 type ServiceSelectionData struct {
 	Name        string
 	DisplayName string
-	Status      string // "not_connected", "connected", "expired", "error"
-	ErrorMsg    string
+	Status      string // "not_connected", "connected", "expired"
 	ConnectURL  string // Pre-generated OAuth connect URL
 }
 
