@@ -229,7 +229,7 @@ func TestCallbackHandlerProviderError(t *testing.T) {
 	})
 
 	t.Run("falls back to the token page without a state", func(t *testing.T) {
-		location := callback(t, url.Values{"error": {"invalid_request"}, "error_description": {"Hosted MCP OAuth requires a resource URL."}})
+		location := callback(t, url.Values{"error": {"invalid_request"}, "error_description": {"A resource parameter is required."}})
 
 		assert.Equal(t, "/my/tokens", location.Path)
 		assert.Equal(t, "error", location.Query().Get("type"))
