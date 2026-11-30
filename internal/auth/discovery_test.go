@@ -27,6 +27,7 @@ type backend struct {
 	authServerBody      string
 	authServerIssuer    string
 	registrationOmitted bool
+	authMethods         string
 
 	requests []string
 }
@@ -98,6 +99,10 @@ func (b *backend) start(t *testing.T) *httptest.Server {
 			if b.registrationOmitted {
 				registration = ""
 			}
+			authMethods := b.authMethods
+			if authMethods == "" {
+				authMethods = `["none", "client_secret_post"]`
+			}
 			body = fmt.Sprintf(`{
 				"issuer": "%s",
 				"authorization_endpoint": "%s/oauth/authorize",
@@ -105,8 +110,8 @@ func (b *backend) start(t *testing.T) *httptest.Server {
 				%s
 				"code_challenge_methods_supported": ["S256"],
 				"grant_types_supported": ["authorization_code", "refresh_token"],
-				"token_endpoint_auth_methods_supported": ["none", "client_secret_post"]
-			}`, issuer, server.URL, server.URL, registration)
+				"token_endpoint_auth_methods_supported": %s
+			}`, issuer, server.URL, server.URL, registration, authMethods)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(body))
@@ -135,6 +140,8 @@ func TestDiscoverOAuth(t *testing.T) {
 		assert.Equal(t, server.URL+"/oauth/token", discovered.TokenURL)
 		assert.Equal(t, server.URL+"/register", discovered.RegistrationURL)
 		assert.Equal(t, []string{"ZohoMCP.tool.execute", "ZohoMCP.tool.read"}, discovered.Scopes)
+		assert.Equal(t, b.resourceURL(server), discovered.Resource)
+		assert.Equal(t, []string{"none", "client_secret_post"}, discovered.TokenEndpointAuthMethods)
 		assert.Contains(t, b.requests, "POST /mcp/abc123/message")
 	})
 
