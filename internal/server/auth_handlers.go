@@ -781,18 +781,6 @@ func (h *AuthHandlers) ServiceSelectionHandler(w http.ResponseWriter, r *http.Re
 				displayName = serverConfig.UserAuthentication.DisplayName
 			}
 
-			errorMsg := ""
-			if r.URL.Query().Get("error") != "" && r.URL.Query().Get("service") == name {
-				status = "error"
-				errorMsg = r.URL.Query().Get("error_msg")
-				if errorMsg == "" {
-					errorMsg = r.URL.Query().Get("error_description")
-				}
-				if errorMsg == "" {
-					errorMsg = "OAuth connection failed"
-				}
-			}
-
 			connectURL := ""
 			if h.serviceOAuthClient != nil {
 				connectURL = h.serviceOAuthClient.GetConnectURL(name, returnURL)
@@ -802,7 +790,6 @@ func (h *AuthHandlers) ServiceSelectionHandler(w http.ResponseWriter, r *http.Re
 				Name:        name,
 				DisplayName: displayName,
 				Status:      status,
-				ErrorMsg:    errorMsg,
 				ConnectURL:  connectURL,
 			})
 		}

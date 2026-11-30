@@ -37,6 +37,8 @@ type authServerMetadata struct {
 	AuthorizationEndpoint string `json:"authorization_endpoint"`
 	TokenEndpoint         string `json:"token_endpoint"`
 	RegistrationEndpoint  string `json:"registration_endpoint"`
+
+	TokenEndpointAuthMethodsSupported []string `json:"token_endpoint_auth_methods_supported"`
 }
 
 // discoveredOAuth is what a backend advertises about its authorization server.
@@ -46,6 +48,9 @@ type discoveredOAuth struct {
 	TokenURL         string
 	RegistrationURL  string
 	Scopes           []string
+	Resource         string
+
+	TokenEndpointAuthMethods []string
 }
 
 // discoverOAuth reads a backend's authorization server out of its 401 challenge:
@@ -81,6 +86,9 @@ func discoverOAuth(ctx context.Context, hc *http.Client, transport config.MCPCli
 		TokenURL:         meta.TokenEndpoint,
 		RegistrationURL:  meta.RegistrationEndpoint,
 		Scopes:           resource.ScopesSupported,
+		Resource:         resource.Resource,
+
+		TokenEndpointAuthMethods: meta.TokenEndpointAuthMethodsSupported,
 	}, nil
 }
 

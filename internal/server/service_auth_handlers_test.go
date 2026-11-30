@@ -185,3 +185,60 @@ func TestGetUserFriendlyOAuthError(t *testing.T) {
 		})
 	}
 }
+
+func TestCallbackHandlerProviderError(t *testing.T) {
+	store := storage.NewMemoryStorage()
+	oauthClient := auth.NewServiceOAuthClient(store, "https://mcp-front.example.com", []byte(strings.Repeat("k", 32)))
+	serviceConfig := &config.MCPClientConfig{
+		RequiresUserToken: true,
+		UserAuthentication: &config.UserAuthentication{
+			Type:             config.UserAuthTypeOAuth,
+			ClientID:         config.Secret("client-id"),
+			AuthorizationURL: "https://test.example.com/oauth/authorize",
+			TokenURL:         "https://test.example.com/oauth/token",
+		},
+	}
+	handlers := NewServiceAuthHandlers(oauthClient, map[string]*config.MCPClientConfig{"test-service": serviceConfig}, store, &recordingTokenListener{})
+
+	callback := func(t *testing.T, query url.Values) *url.URL {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/oauth/callback/test-service?"+query.Encode(), nil)
+		req.SetPathValue("service", "test-service")
+		rec := httptest.NewRecorder()
+
+		handlers.CallbackHandler(rec, req)
+
+		require.Equal(t, http.StatusFound, rec.Code)
+		location, err := url.Parse(rec.Header().Get("Location"))
+		require.NoError(t, err)
+		return location
+	}
+
+	t.Run("returns to the page the user connected from", func(t *testing.T) {
+		authURL, err := oauthClient.StartOAuthFlow(context.Background(), "user@example.com", "test-service", "/oauth/services?state=upstream", serviceConfig)
+		require.NoError(t, err)
+		parsed, err := url.Parse(authURL)
+		require.NoError(t, err)
+
+		location := callback(t, url.Values{"error": {"access_denied"}, "state": {parsed.Query().Get("state")}})
+
+		assert.Equal(t, "/oauth/services", location.Path)
+		assert.Equal(t, "upstream", location.Query().Get("state"))
+		assert.Equal(t, "error", location.Query().Get("type"))
+		assert.Contains(t, location.Query().Get("message"), "cancelled")
+	})
+
+	t.Run("falls back to the token page without a state", func(t *testing.T) {
+		location := callback(t, url.Values{"error": {"invalid_request"}, "error_description": {"A resource parameter is required."}})
+
+		assert.Equal(t, "/my/tokens", location.Path)
+		assert.Equal(t, "error", location.Query().Get("type"))
+		assert.NotEmpty(t, location.Query().Get("message"))
+	})
+
+	t.Run("falls back to the token page with a forged state", func(t *testing.T) {
+		location := callback(t, url.Values{"error": {"access_denied"}, "state": {"forged"}})
+
+		assert.Equal(t, "/my/tokens", location.Path)
+	})
+}

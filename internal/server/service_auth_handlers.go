@@ -110,7 +110,6 @@ func (h *ServiceAuthHandlers) CallbackHandler(w http.ResponseWriter, r *http.Req
 	state := r.URL.Query().Get("state")
 	errorParam := r.URL.Query().Get("error")
 
-	// Handle OAuth errors
 	if errorParam != "" {
 		errorDesc := r.URL.Query().Get("error_description")
 		log.LogWarnWithFields("oauth_handlers", "OAuth error from provider", map[string]any{
@@ -118,18 +117,7 @@ func (h *ServiceAuthHandlers) CallbackHandler(w http.ResponseWriter, r *http.Req
 			"error":       errorParam,
 			"description": errorDesc,
 		})
-
-		// Service OAuth errors always redirect back to interstitial page
-		// This maintains user context in the upstream OAuth flow
-		errorMsg := getUserFriendlyOAuthError(errorParam, errorDesc)
-
-		// Redirect to interstitial page with error
-		errorURL := fmt.Sprintf("/oauth/services?error=%s&service=%s&error_msg=%s",
-			url.QueryEscape(errorParam),
-			url.QueryEscape(serviceName),
-			url.QueryEscape(errorMsg),
-		)
-		http.Redirect(w, r, errorURL, http.StatusFound)
+		redirectToReturnURL(w, r, h.returnURLFromState(state), getUserFriendlyOAuthError(errorParam, errorDesc), "error")
 		return
 	}
 
@@ -159,19 +147,11 @@ func (h *ServiceAuthHandlers) CallbackHandler(w http.ResponseWriter, r *http.Req
 			"error":   err.Error(),
 		})
 
-		// User-friendly error message
 		message := "Failed to complete OAuth authorization"
-		if strings.Contains(err.Error(), "invalid state") {
+		if strings.Contains(err.Error(), "invalid or expired state") {
 			message = "OAuth session expired. Please try again"
 		}
-
-		// Service OAuth callback errors always redirect back to interstitial page
-		// This maintains user context in the upstream OAuth flow
-		errorURL := fmt.Sprintf("/oauth/services?error=callback_failed&service=%s&error_msg=%s",
-			url.QueryEscape(serviceName),
-			url.QueryEscape(message),
-		)
-		http.Redirect(w, r, errorURL, http.StatusFound)
+		redirectToReturnURL(w, r, h.returnURLFromState(state), message, "error")
 		return
 	}
 
@@ -189,19 +169,36 @@ func (h *ServiceAuthHandlers) CallbackHandler(w http.ResponseWriter, r *http.Req
 		displayName = serviceConfig.UserAuthentication.DisplayName
 	}
 
-	// Redirect to the page the user started from, or /my/tokens as fallback
-	redirectTarget := "/my/tokens"
-	if isValidReturnURL(result.ReturnURL) {
-		redirectTarget = result.ReturnURL
+	redirectToReturnURL(w, r, result.ReturnURL, fmt.Sprintf("Successfully connected to %s", displayName), "success")
+}
+
+// A provider that reports an error may omit the state, and with it the page the
+// user connected from.
+func (h *ServiceAuthHandlers) returnURLFromState(state string) string {
+	if state == "" {
+		return ""
+	}
+	stateData, err := h.oauthClient.VerifyState(state)
+	if err != nil {
+		return ""
+	}
+	return stateData.ReturnURL
+}
+
+// redirectToReturnURL sends the user back to returnURL, or to /my/tokens when it
+// is not a safe relative path, with a message both pages render.
+func redirectToReturnURL(w http.ResponseWriter, r *http.Request, returnURL, message, messageType string) {
+	target := "/my/tokens"
+	if isValidReturnURL(returnURL) {
+		target = returnURL
 	}
 
-	u, _ := url.Parse(redirectTarget)
+	u, _ := url.Parse(target)
 	q := u.Query()
-	q.Set("message", fmt.Sprintf("Successfully connected to %s", displayName))
-	q.Set("type", "success")
+	q.Set("message", message)
+	q.Set("type", messageType)
 	u.RawQuery = q.Encode()
-	successURL := u.String()
-	http.Redirect(w, r, successURL, http.StatusFound)
+	http.Redirect(w, r, u.String(), http.StatusFound)
 }
 
 // getUserFriendlyOAuthError converts OAuth error codes to user-friendly messages

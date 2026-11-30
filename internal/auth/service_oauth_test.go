@@ -22,6 +22,7 @@ func TestStartOAuthFlow(t *testing.T) {
 	client := NewServiceOAuthClient(store, "https://mcp-front.example.com", []byte(strings.Repeat("test-key", 4)))
 
 	serviceConfig := &config.MCPClientConfig{
+		URL:               "https://service.example.com/mcp",
 		RequiresUserToken: true,
 		UserAuthentication: &config.UserAuthentication{
 			Type:             config.UserAuthTypeOAuth,
@@ -47,12 +48,15 @@ func TestStartOAuthFlow(t *testing.T) {
 	assert.Contains(t, authURL, "redirect_uri=https%3A%2F%2Fmcp-front.example.com%2Foauth%2Fcallback%2Ftest-service")
 	assert.Contains(t, authURL, "scope=read+write")
 	assert.Contains(t, authURL, "state=") // State should be present
+	assert.Contains(t, authURL, "resource=https%3A%2F%2Fservice.example.com%2Fmcp")
 }
 
 func TestHandleCallback(t *testing.T) {
 	// Create mock token endpoint
+	var tokenForm url.Values
 	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// oauth2 library handles the request format, just return tokens
+		require.NoError(t, r.ParseForm())
+		tokenForm = r.PostForm
 		response := map[string]any{
 			"access_token":  "mock-access-token",
 			"refresh_token": "mock-refresh-token",
@@ -70,6 +74,7 @@ func TestHandleCallback(t *testing.T) {
 	client := NewServiceOAuthClient(store, "https://mcp-front.example.com", []byte(strings.Repeat("test-key", 4)))
 
 	serviceConfig := &config.MCPClientConfig{
+		URL:               "https://service.example.com/mcp",
 		RequiresUserToken: true,
 		UserAuthentication: &config.UserAuthentication{
 			Type:             config.UserAuthTypeOAuth,
@@ -116,7 +121,45 @@ func TestHandleCallback(t *testing.T) {
 	assert.Equal(t, storage.TokenTypeOAuth, storedToken.Type)
 	assert.Equal(t, "mock-access-token", storedToken.OAuthData.AccessToken)
 	assert.Equal(t, "mock-refresh-token", storedToken.OAuthData.RefreshToken)
+	assert.Equal(t, "https://service.example.com/mcp", tokenForm.Get("resource"))
+}
 
+func TestHandleCallbackAsAPublicClient(t *testing.T) {
+	var tokenRequest *http.Request
+	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, r.ParseForm())
+		tokenRequest = r
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token": "public-access-token", "token_type": "Bearer", "expires_in": 3600}`))
+	}))
+	defer tokenServer.Close()
+
+	client := NewServiceOAuthClient(storage.NewMemoryStorage(), "https://mcp-front.example.com", []byte(strings.Repeat("test-key", 4)))
+	serviceConfig := &config.MCPClientConfig{
+		URL:               "https://service.example.com/mcp",
+		RequiresUserToken: true,
+		UserAuthentication: &config.UserAuthentication{
+			Type:             config.UserAuthTypeOAuth,
+			ClientID:         config.Secret("public-client-id"),
+			AuthorizationURL: "https://service.example.com/oauth/authorize",
+			TokenURL:         tokenServer.URL,
+		},
+	}
+
+	authURL, err := client.StartOAuthFlow(context.Background(), "user@example.com", "test-service", "/my/tokens", serviceConfig)
+	require.NoError(t, err)
+	parsedURL, err := url.Parse(authURL)
+	require.NoError(t, err)
+
+	_, err = client.HandleCallback(context.Background(), "test-service", "test-code", parsedURL.Query().Get("state"), serviceConfig)
+	require.NoError(t, err)
+
+	require.NotNil(t, tokenRequest)
+	assert.Empty(t, tokenRequest.Header.Get("Authorization"))
+	assert.Equal(t, "public-client-id", tokenRequest.PostForm.Get("client_id"))
+	assert.False(t, tokenRequest.PostForm.Has("client_secret"))
+	assert.NotEmpty(t, tokenRequest.PostForm.Get("code_verifier"))
+	assert.Equal(t, "https://service.example.com/mcp", tokenRequest.PostForm.Get("resource"))
 }
 
 func TestRefreshToken(t *testing.T) {
@@ -127,6 +170,7 @@ func TestRefreshToken(t *testing.T) {
 
 		assert.Equal(t, "refresh_token", r.FormValue("grant_type"))
 		assert.Equal(t, "old-refresh-token", r.FormValue("refresh_token"))
+		assert.Equal(t, "https://service.example.com/mcp", r.FormValue("resource"))
 
 		response := map[string]any{
 			"access_token":  "new-access-token",
@@ -162,6 +206,7 @@ func TestRefreshToken(t *testing.T) {
 	require.NoError(t, err)
 
 	serviceConfig := &config.MCPClientConfig{
+		URL: "https://service.example.com/mcp",
 		UserAuthentication: &config.UserAuthentication{
 			Type:             config.UserAuthTypeOAuth,
 			ClientID:         config.Secret("test-client-id"),
@@ -233,6 +278,35 @@ func TestResolveOAuthDiscoversWhatConfigOmits(t *testing.T) {
 	assert.Equal(t, server.URL+"/register", resolved.registrationURL)
 	assert.Equal(t, []string{"ZohoMCP.tool.execute", "ZohoMCP.tool.read"}, resolved.scopes)
 	assert.Empty(t, resolved.clientID)
+}
+
+func TestResolveOAuthResource(t *testing.T) {
+	t.Run("uses the resource the backend advertises", func(t *testing.T) {
+		b := &backend{}
+		server := b.start(t)
+		b.resourceBody = fmt.Sprintf(`{"resource": "https://canonical.example.com/mcp", "authorization_servers": ["%s"]}`, server.URL)
+		client := serviceOAuthTestClient(t)
+
+		resolved, err := client.resolveOAuth(context.Background(), "someserver", discoverableServer(b.resourceURL(server), &config.UserAuthentication{
+			Type: config.UserAuthTypeOAuth,
+		}))
+		require.NoError(t, err)
+		assert.Equal(t, "https://canonical.example.com/mcp", resolved.resource)
+	})
+
+	t.Run("falls back to the configured url without discovery", func(t *testing.T) {
+		client := serviceOAuthTestClient(t)
+
+		resolved, err := client.resolveOAuth(context.Background(), "someserver", discoverableServer("https://service.example.com/mcp", &config.UserAuthentication{
+			Type:             config.UserAuthTypeOAuth,
+			ClientID:         config.Secret("configured-id"),
+			AuthorizationURL: "https://service.example.com/oauth/authorize",
+			TokenURL:         "https://service.example.com/oauth/token",
+		}))
+		require.NoError(t, err)
+		assert.False(t, resolved.discovered)
+		assert.Equal(t, "https://service.example.com/mcp", resolved.resource)
+	})
 }
 
 func TestResolveOAuthConfigWins(t *testing.T) {
@@ -393,6 +467,53 @@ func TestRegisterClientUsesTheDiscoveredEndpointAndScopes(t *testing.T) {
 
 	assert.Equal(t, "registered-id", reg.ClientID)
 	assert.Equal(t, "ZohoMCP.tool.execute", registrationBody["scope"])
+	assert.Equal(t, "client_secret_post", registrationBody["token_endpoint_auth_method"])
+}
+
+func TestRegisterClientAsAPublicClient(t *testing.T) {
+	var registrationBody map[string]any
+	b := &backend{authMethods: `["none"]`}
+	server := b.start(t)
+
+	registrar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&registrationBody))
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"client_id": "public-id"}`))
+	}))
+	defer registrar.Close()
+	b.authServerBody = fmt.Sprintf(`{"issuer": "%s", "authorization_endpoint": "%s/oauth/authorize", "token_endpoint": "%s/oauth/token", "registration_endpoint": "%s", "token_endpoint_auth_methods_supported": ["none"]}`,
+		server.URL, server.URL, server.URL, registrar.URL)
+
+	client := serviceOAuthTestClient(t)
+	resolved, err := client.resolveOAuth(context.Background(), "someserver", discoverableServer(b.resourceURL(server), &config.UserAuthentication{
+		Type: config.UserAuthTypeOAuth,
+	}))
+	require.NoError(t, err)
+
+	reg, err := client.registerClient(context.Background(), "someserver", resolved)
+	require.NoError(t, err)
+
+	assert.Equal(t, "none", registrationBody["token_endpoint_auth_method"])
+	assert.Equal(t, "public-id", reg.ClientID)
+	assert.Empty(t, reg.ClientSecret)
+}
+
+func TestRegistrationAuthMethod(t *testing.T) {
+	tests := []struct {
+		supported []string
+		want      string
+	}{
+		{supported: nil, want: "client_secret_post"},
+		{supported: []string{"client_secret_post"}, want: "client_secret_post"},
+		{supported: []string{"client_secret_basic"}, want: "client_secret_post"},
+		{supported: []string{"none", "client_secret_post"}, want: "client_secret_post"},
+		{supported: []string{"none"}, want: "none"},
+	}
+	for _, tt := range tests {
+		t.Run(strings.Join(tt.supported, ","), func(t *testing.T) {
+			assert.Equal(t, tt.want, registrationAuthMethod(tt.supported))
+		})
+	}
 }
 
 func TestRegisterClientWithoutARegistrationEndpoint(t *testing.T) {
@@ -434,4 +555,5 @@ func TestStartOAuthFlowFromDiscovery(t *testing.T) {
 	assert.Contains(t, authURL, server.URL+"/oauth/authorize")
 	assert.Contains(t, authURL, "client_id=registered-id")
 	assert.Contains(t, authURL, "scope=ZohoMCP.tool.execute+ZohoMCP.tool.read")
+	assert.Contains(t, authURL, "resource="+url.QueryEscape(b.resourceURL(server)))
 }

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -83,12 +84,29 @@ type resolvedOAuth struct {
 	registrationURL  string
 	issuer           string
 	scopes           []string
+	resource         string
+	tokenAuthMethods []string
 	discovered       bool
+}
+
+// serviceOAuth2Config pairs an oauth2.Config with the RFC 8707 resource that every
+// authorization, token and refresh request for the service names.
+type serviceOAuth2Config struct {
+	*oauth2.Config
+	resource string
+}
+
+// A service without a url, such as a stdio server, has no resource to name.
+func (c *serviceOAuth2Config) withResource(opts ...oauth2.AuthCodeOption) []oauth2.AuthCodeOption {
+	if c.resource == "" {
+		return opts
+	}
+	return append(opts, oauth2.SetAuthURLParam("resource", c.resource))
 }
 
 // getOAuth2Config builds an oauth2.Config for the given service, performing dynamic
 // client registration if no clientId is configured.
-func (c *ServiceOAuthClient) getOAuth2Config(ctx context.Context, serviceName string, serverConfig *config.MCPClientConfig) (*oauth2.Config, error) {
+func (c *ServiceOAuthClient) getOAuth2Config(ctx context.Context, serviceName string, serverConfig *config.MCPClientConfig) (*serviceOAuth2Config, error) {
 	resolved, err := c.resolveOAuth(ctx, serviceName, serverConfig)
 	if err != nil {
 		return nil, err
@@ -106,15 +124,25 @@ func (c *ServiceOAuthClient) getOAuth2Config(ctx context.Context, serviceName st
 		clientSecret = reg.ClientSecret
 	}
 
-	return &oauth2.Config{
-		ClientID:     clientID,
-		ClientSecret: clientSecret,
-		Endpoint: oauth2.Endpoint{
-			AuthURL:  resolved.authorizationURL,
-			TokenURL: resolved.tokenURL,
+	endpoint := oauth2.Endpoint{
+		AuthURL:  resolved.authorizationURL,
+		TokenURL: resolved.tokenURL,
+	}
+	// Left to probe, oauth2 first sends a public client's id as Basic auth with an
+	// empty password, which a public-only server rejects.
+	if clientSecret == "" {
+		endpoint.AuthStyle = oauth2.AuthStyleInParams
+	}
+
+	return &serviceOAuth2Config{
+		Config: &oauth2.Config{
+			ClientID:     clientID,
+			ClientSecret: clientSecret,
+			Endpoint:     endpoint,
+			RedirectURL:  fmt.Sprintf("%s/oauth/callback/%s", c.baseURL, serviceName),
+			Scopes:       resolved.scopes,
 		},
-		RedirectURL: fmt.Sprintf("%s/oauth/callback/%s", c.baseURL, serviceName),
-		Scopes:      resolved.scopes,
+		resource: resolved.resource,
 	}, nil
 }
 
@@ -129,6 +157,7 @@ func (c *ServiceOAuthClient) resolveOAuth(ctx context.Context, serviceName strin
 		authorizationURL: auth.AuthorizationURL,
 		tokenURL:         auth.TokenURL,
 		scopes:           auth.Scopes,
+		resource:         serverConfig.URL,
 	}
 
 	endpointsConfigured := resolved.authorizationURL != "" && resolved.tokenURL != ""
@@ -157,7 +186,11 @@ func (c *ServiceOAuthClient) resolveOAuth(ctx context.Context, serviceName strin
 	if len(resolved.scopes) == 0 {
 		resolved.scopes = discovered.Scopes
 	}
+	if discovered.Resource != "" {
+		resolved.resource = discovered.Resource
+	}
 	resolved.registrationURL = discovered.RegistrationURL
+	resolved.tokenAuthMethods = discovered.TokenEndpointAuthMethods
 	resolved.issuer = discovered.Issuer
 	resolved.discovered = true
 
@@ -226,7 +259,7 @@ func (c *ServiceOAuthClient) getOrRegisterClient(ctx context.Context, serviceNam
 
 // registerClient performs RFC 7591 dynamic client registration with the upstream service.
 func (c *ServiceOAuthClient) registerClient(ctx context.Context, serviceName string, resolved *resolvedOAuth) (*storage.ServiceRegistration, error) {
-	registrationURL, err := c.registrationEndpoint(ctx, resolved)
+	registrationURL, authMethods, err := c.registrationEndpoint(ctx, resolved)
 	if err != nil {
 		return nil, fmt.Errorf("failed to discover registration endpoint: %w", err)
 	}
@@ -238,7 +271,7 @@ func (c *ServiceOAuthClient) registerClient(ctx context.Context, serviceName str
 		"client_name":                "mcp-front",
 		"grant_types":                []string{"authorization_code", "refresh_token"},
 		"response_types":             []string{"code"},
-		"token_endpoint_auth_method": "client_secret_post",
+		"token_endpoint_auth_method": registrationAuthMethod(authMethods),
 	}
 	if len(resolved.scopes) > 0 {
 		reqBody["scope"] = strings.Join(resolved.scopes, " ")
@@ -304,29 +337,43 @@ func (c *ServiceOAuthClient) registerClient(ctx context.Context, serviceName str
 	return reg, nil
 }
 
-// Without discovery there is no issuer to ask, so the authorization endpoint's own
-// origin stands in for one.
-func (c *ServiceOAuthClient) registrationEndpoint(ctx context.Context, resolved *resolvedOAuth) (string, error) {
+// registrationEndpoint returns the registration endpoint and the token endpoint
+// auth methods the authorization server supports. Without discovery there is no
+// issuer to ask, so the authorization endpoint's own origin stands in for one.
+func (c *ServiceOAuthClient) registrationEndpoint(ctx context.Context, resolved *resolvedOAuth) (string, []string, error) {
 	if resolved.discovered {
 		if resolved.registrationURL == "" {
-			return "", fmt.Errorf("authorization server %s advertises no registration_endpoint: set clientId and clientSecret", resolved.issuer)
+			return "", nil, fmt.Errorf("authorization server %s advertises no registration_endpoint: set clientId and clientSecret", resolved.issuer)
 		}
-		return resolved.registrationURL, nil
+		return resolved.registrationURL, resolved.tokenAuthMethods, nil
 	}
 
 	u, err := url.Parse(resolved.authorizationURL)
 	if err != nil {
-		return "", fmt.Errorf("failed to parse authorization URL: %w", err)
+		return "", nil, fmt.Errorf("failed to parse authorization URL: %w", err)
 	}
 
 	meta, err := fetchAuthServerMetadata(ctx, c.httpClient, u.Scheme+"://"+u.Host)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if meta.RegistrationEndpoint == "" {
-		return "", fmt.Errorf("OAuth metadata missing registration_endpoint")
+		return "", nil, fmt.Errorf("OAuth metadata missing registration_endpoint")
 	}
-	return meta.RegistrationEndpoint, nil
+	return meta.RegistrationEndpoint, meta.TokenEndpointAuthMethodsSupported, nil
+}
+
+// registrationAuthMethod registers a confidential client unless the authorization
+// server supports no client secret method, in which case the client is public and
+// PKCE alone protects the code exchange. Metadata without the list defaults to
+// client_secret_basic (RFC 8414 section 2).
+func registrationAuthMethod(supported []string) string {
+	if len(supported) == 0 ||
+		slices.Contains(supported, "client_secret_post") ||
+		slices.Contains(supported, "client_secret_basic") {
+		return "client_secret_post"
+	}
+	return "none"
 }
 
 // StartOAuthFlow initiates OAuth flow for a service
@@ -364,7 +411,7 @@ func (c *ServiceOAuthClient) StartOAuthFlow(
 	}
 
 	// Generate authorization URL with PKCE (S256)
-	authURL := oauth2Config.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier))
+	authURL := oauth2Config.AuthCodeURL(state, oauth2Config.withResource(oauth2.S256ChallengeOption(verifier))...)
 
 	log.LogInfoWithFields("service_oauth", "Starting OAuth flow", map[string]any{
 		"service":  serviceName,
@@ -384,10 +431,9 @@ func (c *ServiceOAuthClient) HandleCallback(
 	state string,
 	serviceConfig *config.MCPClientConfig,
 ) (*CallbackResult, error) {
-	// Verify and decode signed state
-	var stateData ServiceOAuthState
-	if err := c.stateSigner.Verify(state, &stateData); err != nil {
-		return nil, fmt.Errorf("invalid or expired state parameter: %w", err)
+	stateData, err := c.VerifyState(state)
+	if err != nil {
+		return nil, err
 	}
 
 	// Validate service matches
@@ -406,7 +452,7 @@ func (c *ServiceOAuthClient) HandleCallback(
 	}
 
 	// Exchange code for token with PKCE verifier
-	token, err := oauth2Config.Exchange(ctx, code, oauth2.VerifierOption(stateData.PKCEVerifier))
+	token, err := oauth2Config.Exchange(ctx, code, oauth2Config.withResource(oauth2.VerifierOption(stateData.PKCEVerifier))...)
 	if err != nil {
 		log.LogErrorWithFields("service_oauth", "Failed to exchange code for token", map[string]any{
 			"service": serviceName,
@@ -446,6 +492,16 @@ func (c *ServiceOAuthClient) HandleCallback(
 		UserEmail: stateData.UserEmail,
 		ReturnURL: stateData.ReturnURL,
 	}, nil
+}
+
+// VerifyState decodes a state parameter this client signed, failing when the
+// signature is invalid or the state has expired.
+func (c *ServiceOAuthClient) VerifyState(state string) (*ServiceOAuthState, error) {
+	var stateData ServiceOAuthState
+	if err := c.stateSigner.Verify(state, &stateData); err != nil {
+		return nil, fmt.Errorf("invalid or expired state parameter: %w", err)
+	}
+	return &stateData, nil
 }
 
 // RefreshToken refreshes an OAuth token if needed
@@ -519,7 +575,11 @@ func (c *ServiceOAuthClient) RefreshToken(
 	// - We decide WHEN to refresh (5-minute threshold via our check + earlyExpiry)
 	// - oauth2 library decides HOW to refresh (HTTP request format, error handling,
 	//   refresh token rotation, provider-specific quirks across OAuth providers)
-	baseSource := oauth2Config.TokenSource(ctx, oldToken)
+	refreshCtx := ctx
+	if oauth2Config.resource != "" {
+		refreshCtx = context.WithValue(ctx, oauth2.HTTPClient, c.httpClientWithResource(oauth2Config.resource))
+	}
+	baseSource := oauth2Config.TokenSource(refreshCtx, oldToken)
 	earlyRefreshSource := oauth2.ReuseTokenSourceWithExpiry(oldToken, baseSource, TokenRefreshThreshold)
 	newToken, err := earlyRefreshSource.Token()
 	if err != nil {
@@ -566,6 +626,53 @@ func (c *ServiceOAuthClient) RefreshToken(
 	})
 
 	return nil
+}
+
+// oauth2's refresh request accepts no extra parameters, so the resource is added
+// to its form body on the way out.
+func (c *ServiceOAuthClient) httpClientWithResource(resource string) *http.Client {
+	base := c.httpClient.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return &http.Client{
+		Timeout:   c.httpClient.Timeout,
+		Transport: resourceParamTransport{base: base, resource: resource},
+	}
+}
+
+type resourceParamTransport struct {
+	base     http.RoundTripper
+	resource string
+}
+
+func (t resourceParamTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method != http.MethodPost || req.Body == nil ||
+		req.Header.Get("Content-Type") != "application/x-www-form-urlencoded" {
+		return t.base.RoundTrip(req)
+	}
+
+	body, err := io.ReadAll(req.Body)
+	req.Body.Close()
+	if err != nil {
+		return nil, fmt.Errorf("reading token request body: %w", err)
+	}
+	form, err := url.ParseQuery(string(body))
+	if err != nil {
+		return nil, fmt.Errorf("parsing token request body: %w", err)
+	}
+	if !form.Has("resource") {
+		form.Set("resource", t.resource)
+	}
+	encoded := form.Encode()
+
+	out := req.Clone(req.Context())
+	out.Body = io.NopCloser(strings.NewReader(encoded))
+	out.ContentLength = int64(len(encoded))
+	out.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader(encoded)), nil
+	}
+	return t.base.RoundTrip(out)
 }
 
 // isUnrecoverableTokenError returns true if the error indicates the refresh
