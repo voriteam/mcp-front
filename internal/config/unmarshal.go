@@ -3,12 +3,12 @@ package config
 import (
 	"encoding/json"
 	"fmt"
-	"maps"
 	"regexp"
 	"strings"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
+	"golang.org/x/oauth2"
 
 	"github.com/stainless-api/mcp-front/internal/log"
 )
@@ -591,17 +591,11 @@ func (p *ProxyConfig) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// WithBearerToken returns a copy of the config with an Authorization: Bearer
-// header injected. Used by the aggregate to apply GCP and client-credentials
-// tokens to outbound backend requests.
-func (c *MCPClientConfig) WithBearerToken(token string) *MCPClientConfig {
-	if token == "" {
-		return c
-	}
+// WithTokenSource returns a copy of the config that authenticates outbound
+// requests with tokens from ts. Shallow copy: no maps are touched.
+func (c *MCPClientConfig) WithTokenSource(ts oauth2.TokenSource) *MCPClientConfig {
 	result := *c
-	result.Headers = make(map[string]string, len(c.Headers)+1)
-	maps.Copy(result.Headers, c.Headers)
-	result.Headers["Authorization"] = "Bearer " + token
+	result.TokenSource = ts
 	return &result
 }
 

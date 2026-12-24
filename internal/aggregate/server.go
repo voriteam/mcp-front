@@ -1034,11 +1034,11 @@ func (s *Server) withConnRetry(ctx context.Context, userEmail, backendName strin
 	// connection is broken or its session was rejected. Evict it either way.
 	s.evictConn(key, c)
 
-	// A stale session or an expired bearer (client-credentials/user tokens are
-	// captured into the pooled connection at createConn and never refreshed in
-	// place) both heal the same way: recreate the connection, which mints a fresh
-	// token, and retry once. Auth errors only retry when the backend has a
-	// re-mintable credential, so a genuinely misconfigured backend is not retried.
+	// A stale session or an expired user token (captured into the pooled
+	// connection at createConn and never refreshed in place) both heal the same
+	// way: recreate the connection, which fetches a fresh token, and retry once.
+	// Auth errors only retry when the backend has a re-mintable credential, so a
+	// genuinely misconfigured backend is not retried.
 	retryable := isSessionError(err) ||
 		(isAuthError(err) && s.hasRefreshableCredential(backendName))
 	if !retryable {
@@ -1206,11 +1206,10 @@ func (s *Server) createConn(ctx context.Context, userEmail, backendName string) 
 	}
 
 	if ts, ok := s.tokenSources[backendName]; ok {
-		token, err := ts.Token()
-		if err != nil {
+		if _, err := ts.Token(); err != nil {
 			return nil, fmt.Errorf("fetching token for %s: %w", backendName, err)
 		}
-		effectiveConfig = effectiveConfig.WithBearerToken(token.AccessToken)
+		effectiveConfig = effectiveConfig.WithTokenSource(ts)
 	}
 
 	if backendConfig.NeedsUserEmail() {

@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"golang.org/x/oauth2"
 )
 
 const DefaultAggregateDelimiter = "."
@@ -237,6 +239,10 @@ type MCPClientConfig struct {
 	// UserEmail is stamped per-connection by the aggregate. Keep it out of
 	// rawConfig in unmarshal.go so a config file cannot set it.
 	UserEmail string `json:"-"`
+
+	// TokenSource supplies the Authorization header for each outbound request,
+	// so a connection that outlives one token sends the next one.
+	TokenSource oauth2.TokenSource `json:"-"`
 
 	// Aggregate server configuration
 	Servers             []string            `json:"servers,omitempty"`
