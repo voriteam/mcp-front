@@ -17,6 +17,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stainless-api/mcp-front/internal/config"
 	"github.com/stainless-api/mcp-front/internal/log"
+	"golang.org/x/oauth2"
 )
 
 // MCPClientInterface is the interface we need from mcp-go client
@@ -78,6 +79,9 @@ func DefaultTransportCreator(conf *config.MCPClientConfig) (MCPClientInterface, 
 			if len(conf.Headers) > 0 {
 				options = append(options, transport.WithHTTPHeaders(conf.Headers))
 			}
+			if conf.TokenSource != nil {
+				options = append(options, transport.WithHTTPHeaderFunc(bearerHeader(conf.TokenSource)))
+			}
 			// mcp-go always serializes an empty "params":{} object on requests
 			// and notifications. Strict MCP servers (e.g. Materialize) reject
 			// it with HTTP 422; an empty params is equivalent to an absent one
@@ -98,6 +102,9 @@ func DefaultTransportCreator(conf *config.MCPClientConfig) (MCPClientInterface, 
 			if len(conf.Headers) > 0 {
 				options = append(options, client.WithHeaders(conf.Headers))
 			}
+			if conf.TokenSource != nil {
+				options = append(options, transport.WithHeaderFunc(bearerHeader(conf.TokenSource)))
+			}
 			mcpClient, err := client.NewSSEMCPClient(conf.URL, options...)
 			if err != nil {
 				return nil, err
@@ -107,6 +114,24 @@ func DefaultTransportCreator(conf *config.MCPClientConfig) (MCPClientInterface, 
 	}
 
 	return nil, errors.New("invalid client type: must have either command or url")
+}
+
+// bearerHeader returns the current token on each call. When the source fails the
+// request goes out unauthenticated, and the backend's rejection reaches the caller.
+//
+// Do not replace this with oauth2.Transport: it re-adds the token on every hop,
+// including a redirect to another host, where net/http drops the header.
+func bearerHeader(ts oauth2.TokenSource) transport.HTTPHeaderFunc {
+	return func(context.Context) map[string]string {
+		token, err := ts.Token()
+		if err != nil {
+			log.LogErrorWithFields("client", "Failed to fetch backend token", map[string]any{
+				"error": err.Error(),
+			})
+			return nil
+		}
+		return map[string]string{"Authorization": "Bearer " + token.AccessToken}
+	}
 }
 
 // stripEmptyParamsTransport is an http.RoundTripper that removes an empty

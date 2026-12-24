@@ -1567,8 +1567,9 @@ func TestTokenSourceAppliedToBackendConfig(t *testing.T) {
 	}
 
 	var (
-		mu   sync.Mutex
-		seen = make(map[string]map[string]string)
+		mu      sync.Mutex
+		seen    = make(map[string]map[string]string)
+		sources = make(map[string]oauth2.TokenSource)
 	)
 	factory := func(conf *config.MCPClientConfig) (client.MCPClientInterface, error) {
 		mu.Lock()
@@ -1579,6 +1580,7 @@ func TestTokenSourceAppliedToBackendConfig(t *testing.T) {
 		for name, bc := range backendConfigs {
 			if conf.URL == bc.URL {
 				seen[name] = headers
+				sources[name] = conf.TokenSource
 			}
 		}
 		mu.Unlock()
@@ -1603,12 +1605,67 @@ func TestTokenSourceAppliedToBackendConfig(t *testing.T) {
 	_, err = srv.getOrCreateConn(context.Background(), "alice@test.com", "plain")
 	require.NoError(t, err)
 
-	assert.Equal(t, "Bearer secret-access-token", seen["mintlify"]["Authorization"])
+	assert.Equal(t, staticTokenSource{"secret-access-token"}, sources["mintlify"])
 	assert.Equal(t, "keep", seen["mintlify"]["X-Existing"])
-	assert.NotContains(t, seen["plain"], "Authorization", "backends without a token source get no Authorization header")
+	assert.Nil(t, sources["plain"], "backends without a token source get none")
 
-	// Original backend config map must not be mutated.
-	assert.NotContains(t, backendConfigs["mintlify"].Headers, "Authorization")
+	assert.Nil(t, backendConfigs["mintlify"].TokenSource, "the shared backend config must not be mutated")
+}
+
+type rotatingTokenSource struct{ token atomic.Value }
+
+func (r *rotatingTokenSource) Token() (*oauth2.Token, error) {
+	return &oauth2.Token{AccessToken: r.token.Load().(string), TokenType: "Bearer"}, nil
+}
+
+// TestPooledConnectionSendsCurrentToken covers a backend that reports a rejected
+// token as a tool result rather than a 401, so nothing evicts the connection.
+func TestPooledConnectionSendsCurrentToken(t *testing.T) {
+	for _, transportType := range []config.MCPClientType{
+		config.MCPClientTypeStreamable,
+		config.MCPClientTypeSSE,
+	} {
+		t.Run(string(transportType), func(t *testing.T) {
+			backend := mcpserver.NewMCPServer("backend", "1.0.0")
+			backend.AddTool(mcp.NewTool("whoami"), func(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return mcp.NewToolResultText(req.Header.Get("Authorization")), nil
+			})
+
+			var handler http.Handler = mcpserver.NewStreamableHTTPServer(backend)
+			path := "/mcp"
+			if transportType == config.MCPClientTypeSSE {
+				handler = mcpserver.NewSSEServer(backend)
+				path = "/sse"
+			}
+			ts := httptest.NewServer(handler)
+			t.Cleanup(ts.Close)
+
+			tokens := &rotatingTokenSource{}
+			tokens.token.Store("first")
+			srv := NewServer(ServerConfig{
+				Name:            "test-aggregate",
+				Backends:        map[string]*config.MCPClientConfig{"cube": {TransportType: transportType, URL: ts.URL + path}},
+				Discovery:       &config.DiscoveryConfig{Timeout: 5 * time.Second, CacheTTL: 60 * time.Second},
+				CreateTransport: client.DefaultTransportCreator,
+				TokenSources:    map[string]oauth2.TokenSource{"cube": tokens},
+			})
+			srv.Start()
+			t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+
+			pooled, err := srv.getOrCreateConn(context.Background(), "user@test.com", "cube")
+			require.NoError(t, err)
+
+			for _, token := range []string{"first", "second"} {
+				tokens.token.Store(token)
+				req := mcp.CallToolRequest{}
+				req.Params.Name = "whoami"
+				result, err := pooled.client.CallTool(context.Background(), req)
+				require.NoError(t, err)
+				require.Len(t, result.Content, 1)
+				assert.Equal(t, "Bearer "+token, result.Content[0].(mcp.TextContent).Text)
+			}
+		})
+	}
 }
 
 // TestRetryOnSessionInvalidation verifies that when a backend rejects a pooled
