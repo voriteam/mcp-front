@@ -591,6 +591,34 @@ func (gc gatewayClient) connect(t *testing.T, gw testGateway, userEmail string) 
 	return c
 }
 
+func (gc gatewayClient) relistNotifications(t *testing.T, c *mcpclient.Client) <-chan struct{} {
+	t.Helper()
+	relisted := make(chan struct{}, 16)
+	acknowledged := make(chan struct{}, 1)
+	c.OnNotification(func(n mcp.JSONRPCNotification) {
+		switch n.Method {
+		case mcp.MethodNotificationToolsListChanged:
+			relisted <- struct{}{}
+		case mcp.MethodNotificationSubscriptionsAcknowledged:
+			acknowledged <- struct{}{}
+		}
+	})
+	if !gc.modern {
+		return relisted
+	}
+	stop, err := c.ListenAsync(context.Background(), mcp.SubscriptionFilter{ToolsListChanged: true}, nil)
+	require.NoError(t, err)
+	t.Cleanup(stop)
+	// ListenAsync returns before the server has the subscription, and a change
+	// made in between is never delivered.
+	select {
+	case <-acknowledged:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected the subscription to be acknowledged")
+	}
+	return relisted
+}
+
 func listToolNames(t *testing.T, c *mcpclient.Client) []string {
 	t.Helper()
 	result, err := c.ListTools(context.Background(), mcp.ListToolsRequest{})
@@ -668,17 +696,7 @@ func TestClientsRelistWhenTheirToolsChange(t *testing.T) {
 			require.Equal(t, []string{"docs.whoami", "linear.whoami"}, listToolNames(t, alice))
 			require.Equal(t, []string{"docs.whoami"}, listToolNames(t, bob))
 
-			relisted := make(chan struct{}, 16)
-			bob.OnNotification(func(n mcp.JSONRPCNotification) {
-				if n.Method == mcp.MethodNotificationToolsListChanged {
-					relisted <- struct{}{}
-				}
-			})
-			if gc.modern {
-				stop, err := bob.ListenAsync(context.Background(), mcp.SubscriptionFilter{ToolsListChanged: true}, nil)
-				require.NoError(t, err)
-				t.Cleanup(stop)
-			}
+			relisted := gc.relistNotifications(t, bob)
 
 			time.Sleep(200 * time.Millisecond)
 			_, err := callWhoami(bob, "docs.whoami")
