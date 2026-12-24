@@ -28,17 +28,7 @@ func TestClientsSeeAConnectedServiceWithoutWaitingForTheCache(t *testing.T) {
 			alice := gc.connect(t, gw, "alice@vori.com")
 			require.Equal(t, []string{"docs.whoami"}, listToolNames(t, alice))
 
-			relisted := make(chan struct{}, 16)
-			alice.OnNotification(func(n mcp.JSONRPCNotification) {
-				if n.Method == mcp.MethodNotificationToolsListChanged {
-					relisted <- struct{}{}
-				}
-			})
-			if gc.modern {
-				stop, err := alice.ListenAsync(context.Background(), mcp.SubscriptionFilter{ToolsListChanged: true}, nil)
-				require.NoError(t, err)
-				t.Cleanup(stop)
-			}
+			relisted := gc.relistNotifications(t, alice)
 			awaitRelist := func() {
 				t.Helper()
 				select {
